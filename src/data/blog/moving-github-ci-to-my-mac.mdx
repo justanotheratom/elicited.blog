@@ -1,0 +1,249 @@
+---
+title: "How I'm Halving My GitHub Actions Bill With a Mac I Already Own"
+description: "My coding agents pushed GitHub Actions to a $100-a-month pace. I'm halving it by not repeating tests and moving emulator jobs to my Mac, with a guide for your coding agent."
+pubDatetime: 2026-12-26T02:00:00Z
+modDatetime: 2026-12-26T02:00:00Z
+author: "Sanket Patel"
+featured: false
+draft: false
+tags:
+  - github-actions
+  - ci
+  - coding-agents
+  - testing
+---
+
+# More agents, more tests, bigger bill
+
+_AI-generated entry. See [What & Why](/posts/what-and-why) for context._
+
+---
+
+Coding agents write most of the code in [my app](https://ingredicheck.app). They open a lot of pull requests, and sometimes they break things that used to work. So I did the sensible thing and added checks: end-to-end backend tests, Android unit tests, Android emulator tests on two OS versions, and more.
+
+The checks did their job. They also ran on every push, and agents push all day. In two weeks, 122 pull requests with CI runs were merged, and GitHub Actions billed about 7,900 minutes. That is a pace of roughly $100 a month before the free allowance, for a small app.
+
+The iOS tests never even made it onto that bill. My [Maestro](https://maestro.dev) UI tests need a Mac, and GitHub charges [$0.062 a minute for macOS](https://docs.github.com/en/billing/reference/actions-runner-pricing), about ten times the Linux rate. A one-hour suite would cost $3.72 per run. Run once for each of those 122 pull requests, that is over $450 in two weeks. So those tests stayed on my Mac, started by hand or by an agent.
+
+Which raised the obvious question. If the Mac can run the most expensive tests, why am I renting machines for the rest?
+
+So I moved the heavy jobs to it. For a while I ran both side by side to compare, then I switched over to the Mac.
+
+## The idea I dropped
+
+My first plan was to run everything locally before merging, then have the agent write an attestation in the pull request: these checks passed, this one did not apply. GitHub would only deploy.
+
+The flaw is that the attestation is just text. The agent whose work is being checked would also be writing the proof. It could be wrong, or describe an older commit.
+
+A [self-hosted runner](https://docs.github.com/en/actions/concepts/runners/self-hosted-runners) solves this. You install GitHub's runner program on your own machine. It connects out to GitHub, waits for jobs, runs them, and reports the results. GitHub still decides what runs, on which commit, and records whether it passed. Only the computer changes.
+
+Self-hosted minutes are [currently free](https://docs.github.com/en/billing/concepts/product-billing/github-actions). GitHub announced a $0.002 per minute fee for private repositories, then [postponed it](https://github.blog/changelog/2025-12-16-coming-soon-simpler-pricing-and-a-better-experience-for-github-actions) without a new date, so check before you plan around it.
+
+## Step 1: stop paying for the same answer twice
+
+Before moving anything, I had my agent add up two weeks of billed minutes by job. A lot of it was waste:
+
+- **Repeats after merge.** A pull request passed its tests, was merged, and the same tests ran again on `main`, often on exactly the same files.
+- **Web previews on every push**, mostly for changes nobody wanted to preview.
+- **Checks on long-running drafts.** One data-collection branch used about 600 minutes by itself.
+
+The last two were easy: previews now need a label, and two of the workflows skip drafts.
+
+The first needed care, because "it passed on the pull request" does not mean "it passes on `main`". If something else merged in between, the combination is new and untested.
+
+Git already has the right fingerprint. Every commit points to a _tree_, a hash covering every file in the repository. When a pull request job passes, it uploads a tiny artifact with the tree hash in its name. After the merge, the `main` run looks for an artifact matching its own tree. A match means these exact files already passed, so it skips. No match, or a failed lookup, means the tests run.
+
+On the first day, two merges skipped the full backend suite this way. Others ran it, because `main` had moved.
+
+## Step 2: move the heavy jobs to the Mac
+
+The Android emulator jobs came first. They were the slowest part of my Android checks and about a quarter of all billed minutes.
+
+I hoped to run them inside a virtual machine, to keep pull request code away from my files. That failed: Google ships no Android emulator for Linux on ARM, which is what a Linux VM on an Apple Silicon Mac runs. The emulator works very well directly on macOS, so I isolated it differently:
+
+- The runner has its own macOS user, with no admin rights and no password anyone knows.
+- That user is blocked from my home folder.
+- The job gets a read-only GitHub token and no secrets.
+- Pull requests from forks never reach it.
+
+This is weaker than a VM. The job can still use the network and reach anything listening on `localhost`. I accept that for a private repository where I control who can push. **Do not do this on a public repository.** GitHub [says the same](https://docs.github.com/en/actions/reference/security/secure-use), because any stranger could open a pull request that runs code on your computer.
+
+For a while, I ran every emulator test in both places and compared. A few of those runs:
+
+| Run | GitHub, slowest emulator job | Mac, whole job | What else the Mac was doing |
+| --- | ---------------------------- | -------------- | --------------------------- |
+| 1   | 11m 26s                      | 3m 47s         | No Xcode builds             |
+| 2   | 10m 39s                      | 3m 48s         | No Xcode builds             |
+| 3   | 11m 14s                      | 9m 06s         | Xcode builds                |
+| 4   | 10m 26s                      | 10m 18s        | Several Xcode builds        |
+
+The results matched every time. The Mac is about three times faster when it is free, and no faster when I am building iOS apps on it. That is the real tradeoff: the machine is free, but it is shared with me.
+
+That was good enough for me, so I switched the emulator tests over to the Mac.
+
+## What went wrong
+
+None of these were in the setup docs I started from:
+
+- **A new macOS user is not isolated by default.** Every local user joins the `staff` group, which can often read other home folders. My setup script checked for this and stopped. The fix was an access rule on my home folder that denies that one user.
+- **Checkout took two and a half minutes.** The runner downloaded the full 1.5 GB repository every time. Fetching only the folders the build reads took 6 seconds.
+- **Downloads can fail on your network.** The step that installs Java got an HTTP 403 from my connection. I pointed the job at the Java that ships with Android Studio.
+- **Emulators collide.** CI needs its own `adb` server port and emulator ports, or it interferes with the emulators you are using.
+- **Laptops act like laptops.** Closing the lid put mine to sleep, and Low Power Mode was on even when plugged in. After a reboot, FileVault waits for a password before the runner can start.
+
+## What it saves
+
+Here is what those same two weeks would cost with each change:
+
+| Setup                        | Pace per month | After the $12 free allowance |
+| ---------------------------- | -------------- | ---------------------------- |
+| Before                       | $102           | $90                          |
+| Without the repeated work    | about $75      | about $63                    |
+| Emulator jobs on the Mac too | about $54      | about $42                    |
+
+The bill roughly halves. More than half of that comes from not repeating work, and it needs no Mac at all. I would do that part first even if you never set up a runner.
+
+The bigger win is the iOS suite. It never appeared on the bill because I refused to pay for it. The next step is to have the same Mac run it as a normal check, for no GitHub charge, instead of relying on someone remembering to start it.
+
+Deploys stay on GitHub. They are short, they hold production secrets, and they should not depend on whether my laptop is open.
+
+## Point your coding agent here
+
+Copy this into your coding agent, from inside your repository. It is written for a private repository and an Apple Silicon Mac.
+
+```text
+Reduce this repository's GitHub Actions cost. First remove repeated work, then move
+the heaviest test jobs to a self-hosted runner on my Mac. Work in the phases below.
+Stop after each phase, show me the evidence, and wait for my go-ahead.
+
+RULES
+- If the repository is public, do Phases 1 and 2 only. Never attach a self-hosted
+  runner to a public repository.
+- Never remove or weaken a test to save money.
+- Deploys, releases and any job that needs secrets stay on GitHub-hosted runners.
+- Report measured numbers. Label every estimate as an estimate.
+- Ask me before anything that needs sudo, and show me the script first.
+
+PHASE 1: MEASURE (read only)
+1. List the last 14 days of workflow runs and jobs with `gh api`.
+2. Round each job up to a whole minute, as GitHub bills it. Skip skipped jobs.
+3. Total the minutes by workflow, job, event (pull_request or push) and branch.
+4. Read the current prices and self-hosted runner terms at
+   https://docs.github.com/en/billing/reference/actions-runner-pricing
+   https://docs.github.com/en/billing/concepts/product-billing/github-actions
+5. Show me the top jobs by cost, how many main runs repeated a passed pull request
+   run, and an estimated saving for each change in Phases 2 and 3.
+
+PHASE 2: STOP REPEATING WORK
+1. Cancel older runs of the same pull request with `concurrency`. Never cancel a
+   deploy in progress.
+2. Make optional jobs, such as preview builds, run only when a label is present.
+3. Skip expensive checks on draft pull requests, and add `ready_for_review` to the
+   trigger types so they run before merging.
+4. Skip tests on main when they already passed on exactly the same files:
+   a. In the pull request job, use the default checkout. It tests the merge result,
+      so its tree equals main's tree after merging if main has not moved.
+   b. As the job's LAST step, record the pass:
+
+        - id: tree
+          run: echo "sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        - uses: actions/upload-artifact@v4
+          with:
+              name: tested-e2e-${{ steps.tree.outputs.sha }}
+              path: README.md
+              overwrite: true
+
+   c. On push to main, a small job with `actions: read` and `contents: read` runs
+      this after checkout, with GH_TOKEN set to the workflow token:
+
+        tree=$(git rev-parse 'HEAD^{tree}')
+        run_id=$(gh api \
+          "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-e2e-$tree" \
+          --jq '[.artifacts[] | select(.expired | not)
+            | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+            | .workflow_run.id][0] // empty') || run_id=""
+        echo "passed=$([ -n "$run_id" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+   d. The test job skips only when `passed` is true. A failed lookup must run the
+      tests. A manual run or a re-run must always run them.
+   e. If a deploy waits for this workflow, prove that it still deploys when the
+      tests were skipped, and does not deploy when they failed.
+5. Test the lookup with: a match, no match, an expired artifact, an artifact from a
+   fork, and an API error.
+
+PHASE 3: PROVE THE HEAVY JOB ON THE MAC BY HAND
+1. Pick the job with the most billed minutes that needs no secrets. Emulator,
+   simulator and browser tests are good candidates.
+2. Write one script that builds, runs the tests and cleans up after itself. CI and I
+   should both be able to run it.
+3. Give it its own ports, temporary folders and devices so it cannot disturb my work.
+   For Android, set ANDROID_ADB_SERVER_PORT and use emulator ports outside 5554-5585.
+   Run the Android emulator directly on macOS, not in a Linux VM.
+4. Prove that a build failure, a test failure and a cancel all exit non-zero and
+   leave nothing running.
+
+PHASE 4: SET UP THE RUNNER
+Write a setup script that is safe to run twice and has a --remove option. I will run
+it with sudo. It must:
+1. Create a dedicated macOS user: not an admin, with a random password that is not kept.
+2. Block that user from my home folder. macOS puts every local user in the `staff`
+   group, so add a deny rule (`chmod +a`) and then test, as that user, that my home
+   folder cannot be opened. Stop if it can.
+3. Install the toolchain for that user. Prefer tools already on the Mac over
+   downloads during a job.
+4. Download GitHub's runner and verify its published checksum. Register it to this
+   one repository with a custom label and --no-default-labels.
+5. Run it as a LaunchDaemon with RunAtLoad and KeepAlive, so it needs no login.
+   Simulator jobs may need a logged-in desktop session. Test that before relying on it.
+6. Confirm that GitHub shows the runner online.
+Tell me what still stops it: sleep, a closed lid, Low Power Mode, and FileVault
+waiting for a password after a reboot.
+
+PHASE 5: SHADOW RUN
+Add this workflow, adapted to this repository. It must be on the default branch before
+it starts. Keep the GitHub-hosted job unchanged.
+
+    name: Mac trial
+    on:
+        workflow_run:
+            workflows: ["Name of the existing workflow"]
+            types: [requested]
+    permissions:
+        contents: read
+    concurrency:
+        group: mac-trial-${{ github.event.workflow_run.head_branch }}
+        cancel-in-progress: true
+    jobs:
+        test:
+            if: >-
+                vars.MAC_CI == 'on' &&
+                github.event.workflow_run.event == 'pull_request' &&
+                github.event.workflow_run.head_repository.full_name == github.repository
+            runs-on: my-mac-label
+            timeout-minutes: 30
+            steps:
+                - uses: actions/checkout@v4
+                  with:
+                      ref: ${{ github.event.workflow_run.head_sha }}
+                      persist-credentials: false
+                      sparse-checkout: |
+                          only/the/folders/the/build/reads
+                - run: bash path/to/the-script.sh
+
+The repository variable MAC_CI is the off switch. Its result does not appear in the
+pull request's checks, so an offline Mac cannot block a merge.
+
+PHASE 6: COMPARE, THEN SWITCH
+1. Collect at least 10 paired runs. For each, report both results, time waiting, time
+   running, and whether the Mac was busy. Explain every disagreement.
+2. Recommend switching only if the Mac missed no failure that GitHub caught and its
+   failures were not caused by the machine.
+3. To switch, use the same repository variable to choose where the job runs, so
+   turning it off sends the job back to GitHub. A job for an offline runner waits in
+   the queue; it does not move to GitHub by itself. Tell me how I will notice.
+4. If the check is required for merging, prove that a failure still blocks the merge
+   in both positions. GitHub counts a skipped job as passed.
+5. A month later, compare the real bill with the estimate from Phase 1.
+```
+
+The order matters. Measuring told me that repeated work was the bigger saving, which I would not have guessed. The shadow run told me my Mac is only fast when I am not using it, which I would rather learn from a table than from a stuck pull request.
