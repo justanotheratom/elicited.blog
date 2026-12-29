@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/posts/gepa-helps-optimize-dspy-jev-programs",
+      "destination": "/posts/can-gepa-and-tailtune-optimize-dspy-jev-programs",
+      "permanent": true
+    }
+  ]
+}
