@@ -1,0 +1,192 @@
+---
+title: "GEPA Helps Optimize DSPy Jev Programs Too"
+description: "I tried four optimizers on a DSPy program that runs on Jev, a decision model. GEPA and TailTune helped, once the reflection model could see everything Jev sees."
+pubDatetime: 2026-12-29T07:00:00Z
+modDatetime: 2026-12-29T07:00:00Z
+author: "Sanket Patel"
+featured: false
+draft: false
+tags:
+  - gepa
+  - dspy
+  - jev
+  - evals
+---
+
+# I tried four optimizers on a Jev program. GEPA and TailTune helped, once the reflection model could see everything Jev sees.
+
+_AI-generated entry. See [What & Why](/posts/what-and-why) for context._
+
+---
+
+[GEPA](/posts/non-obvious-things-about-gepa) improves prompts by having an LLM read what went wrong and rewrite the text. That makes obvious sense when the model you're tuning is itself an LLM.
+
+[Jev](https://docs.typesafe.ai) isn't one in the usual sense. It's TypeSafe's decision model: you give it some state and a typed question, and it returns a probability for each answer in about 0.3 seconds. It writes no text and shows no reasoning. It also has optimizers of its own: ReAnchor, TailTune and SideQuestions.
+
+I ran all four on the same program, which was already right 93% of the time. **GEPA got about one more verdict right in every hundred, and TailTune did at least as well.** SideQuestions and ReAnchor gave me no reliable gain.
+
+## The program
+
+IngrediCheck tells you whether a food product fits your family's dietary restrictions. This program answers one question about a product: `matched`, `uncertain` or `unmatched`. Simplified, it looks like this:
+
+```python
+class MatchDecision(dspy.Signature):
+    """Decide whether a food product fits a family's dietary restrictions."""
+
+    food_notes: str = dspy.InputField()
+    product: str = dspy.InputField()
+    guidance: str = dspy.InputField(desc="Label-reading guides for the restrictions.")
+    verdict: Choice = dspy.OutputField(
+        desc="Does this product fit every member's dietary restrictions?",
+        # criteria:
+        #   matched:   No ingredient conflicts with any member's restrictions
+        #   uncertain: Only a possible conflict: may-contain warning or ambiguous ingredient
+        #   unmatched: An ingredient or Contains statement directly violates a restriction
+    )
+```
+
+DSPy sends the docstring and the inputs to Jev as **state**, the material it reads. The output field becomes the **question**, along with **criteria** that define each answer.
+
+So there are two places to put better text: the instructions, which are state, and the question with its criteria.
+
+## Using GEPA on a decision model
+
+Two things are different from tuning an LLM.
+
+**`dspy.GEPA` only reaches the instructions.** TypeSafe's docs point this out: GEPA runs with Jev, but leaves the question and its criteria unchanged. To tune those, I wrote a small adapter for the `gepa` package that treats the question and criteria as the text to evolve:
+
+```
+# question
+Does this product fit every member's dietary restrictions?
+# matched
+No ingredient conflicts with any member's restrictions
+# uncertain
+Only a possible conflict: may-contain warning or ambiguous ingredient
+# unmatched
+An ingredient or Contains statement directly violates a restriction
+```
+
+**Jev can't tell GEPA why it was wrong.** GEPA learns by reading traces, and Jev's trace is three probabilities. The explanation has to come from the metric, so mine returns the correct answer along with the reviewer's reason for it.
+
+I'm not the first to try this. [Praneeth](https://praneeth16.github.io/blog/adapting-jev-with-gepa) took F1 on a medical dataset from 69.1% to 79.7%. [A Japanese write-up](https://zenn.dev/mskbhd/articles/lab-724-dspy-gepa-jev-instructions-cri) gained 4 to 5 points of accuracy, nearly all of it from the criteria. [leepokai](https://github.com/leepokai/llm-prompt-techniques-on-jev) took one LegalBench task from 81.3% to 100%, while another didn't move. My program was a harder place to look for gains, because it started at 93% and every request already carries a rulebook.
+
+## The other three
+
+- **[TailTune](https://docs.typesafe.ai/cookbooks/question_tuning)** also works on the question and its criteria. It collects wrong answers, then takes turns adding some of them as examples and having an LLM rewrite the text. It keeps a change only if the Brier score, which measures how good the probabilities are, improves on the selection rows. I extended it from yes/no questions to three answers.
+- **[SideQuestions](https://www.cmpnd.ai/blog/optimizing-decision-models-side-questions.html)** leaves your question alone. It invents extra yes/no questions and combines all the answers with a small regression.
+- **[ReAnchor](https://dspy.ai/current/api/experimental/ReAnchor)** changes no text. It adjusts the weights that turn Jev's probabilities into an answer.
+
+## The setup
+
+- **Rows:** 324 labeled scans to learn from, 260 to select on, 800 to report on.
+- **Metric:** 1 minus a cost. Calling a conflicting product `matched` costs the full point, because that is the mistake that can hurt someone. Milder mistakes cost 0.25 or 0.5.
+- **Reflection model:** Claude Opus 5.6 for GEPA, TailTune and SideQuestions. ReAnchor doesn't use one.
+- **Repeats:** three runs for everything that uses a reflection model, because one run can be lucky.
+
+I also scored the untuned program twice, to see how much the result moves when nothing changes.
+
+## Results
+
+Verdicts right on the 800 test scans, one number per run:
+
+| What I ran               | Verdicts right                  |
+| ------------------------ | ------------------------------- |
+| Untuned                  | 93.0%, 93.1%                    |
+| **GEPA on instructions** | **95.1%, 94.8%, kept original** |
+| **GEPA on the question** | **94.1%, 93.0%, 95.3%**         |
+| **TailTune**             | **95.1%, 95.0%, 94.1%**         |
+| SideQuestions            | kept original, all three runs   |
+| ReAnchor, two metrics    | 91.8%, 93.5%                    |
+
+"Kept original" means the optimizer found nothing it trusted more and handed my program back.
+
+Any single run here could be luck, so I averaged each group of three, counting a kept original as it is, and compared it with the untuned program scan by scan. The ranges are 95% intervals:
+
+| Tuned with               | Verdicts right           | Score on my metric         |
+| ------------------------ | ------------------------ | -------------------------- |
+| GEPA on the instructions | +1.2 points (0.4 to 2.0) | +0.0037 (0.0007 to 0.0069) |
+| GEPA on the question     | +1.1 points (0.0 to 2.1) | +0.0053 (0.0008 to 0.0097) |
+| TailTune                 | +1.7 points (0.4 to 3.0) | +0.0053 (0.0009 to 0.0098) |
+
+These sound small, but there were only 7 points left to win. The number of real conflicts called `matched`, the mistake I care about most, stayed at 1 of 414 in every one of these runs.
+
+**Don't read a winner into that table.** TailTune is 0.6 points ahead of GEPA on verdicts, with an interval from -0.3 to 1.5, and they are level on my metric. I also expected GEPA to do better on the question, because that's the part Jev directly answers. That was a tie too. My guess is that Jev reads both, so what matters is that the missing rules reach it, not which field they sit in.
+
+## What they found
+
+Every request already includes guides on reading labels for that family's restrictions. What GEPA and TailTune added was mostly how to apply them. A few of GEPA's rules, shortened:
+
+- One definite conflict decides the verdict, whatever else is doubtful.
+- "Flavour", "flavouring" and "natural and artificial flavor" all count as the guide's "natural flavors".
+- If someone avoids sugar and the product is only banana, answer `uncertain`.
+- Evidence on the label settles a source: glycerin inside a "vegan capsule" is not from an animal.
+
+TailTune's text reads much the same. One run opened with "give the most severe result: any definite conflict means unmatched", which is the first rule above in other words.
+
+I could have written these. I hadn't, because I didn't know Jev needed them. Both optimizers found them by showing Opus the mistakes next to a reviewer's reasons.
+
+## Let the reflection model see everything
+
+My first tries at tuning the question failed, with GEPA and with TailTune. In both cases the fault was in my code.
+
+I had tried to keep requests short and rules general. My versions hid the label guides from the reflection model and capped the length of what it could write. So Opus was fixing the rules without seeing the rulebook, and with little room to write.
+
+| Verdicts right       | With my limits              | Without             |
+| -------------------- | --------------------------- | ------------------- |
+| GEPA on the question | 92.8%, 90.8%, kept original | 94.1%, 93.0%, 95.3% |
+| TailTune             | 93.4%, 90.8%, 92.9%         | 95.1%, 95.0%, 94.1% |
+
+The texts it then wrote ran from 11,000 to 27,000 characters, and Jev handled them fine. I removed several limits at once and reworded the reflection prompt to match, so I can't say which change mattered most.
+
+I found this in GEPA first, fixed it, and nearly published a post saying GEPA was the only optimizer that worked. Then I gave TailTune the same fix.
+
+## Why the other two didn't help
+
+**SideQuestions couldn't beat my original question.** Some sets of extra questions looked good during the search, but none passed its final check on 130 rows it had held back. All three runs returned my program unchanged. That's a good way to fail: it cost me about $5.50 a run and did no harm.
+
+**ReAnchor fixes a model that leans the wrong way.** Mine didn't have a lean so much as missing rules. Fitted to my metric, ReAnchor made the program hedge: good products held back went from 25 to 42 of 232, and the score didn't change.
+
+ReAnchor makes more sense as a last step, since rewriting the text shifts the probabilities. So I also ran it on the eight programs that GEPA and TailTune had changed. It left one alone, made six worse, and took one from 95.1% to 96.4%. That's the highest number I saw, but the program now called 3 real conflicts `matched` instead of 1. I wouldn't take that trade.
+
+This isn't a ranking of the tools. SideQuestions took one benchmark from 57% to 80%, starting from a bare question. Mine started with a rulebook attached.
+
+## How sure am I?
+
+Fairly sure that GEPA and TailTune can help here, and less sure of the size.
+
+- I scored many programs on the same 800 scans, including early attempts I haven't listed, so the best numbers are partly lucky. Scoring the best instructions program a second time gave 94.5% instead of 95.1%.
+- 557 of those scans share a set of food notes with a tuning row. On the 243 that don't, the average gains were 1.7 points for GEPA on the instructions, 2.3 on the question and 1.7 for TailTune. TailTune's interval there includes zero.
+- This is one program and one dataset.
+
+It also isn't free:
+
+|                          | One tuning run | Per 1,000 calls afterwards |
+| ------------------------ | -------------- | -------------------------- |
+| Untuned                  |                | $0.18                      |
+| GEPA on the instructions | $4.10 to $4.49 | $0.31                      |
+| GEPA on the question     | $4.33 to $5.15 | $0.36 to $0.47             |
+| TailTune                 | $1.55 to $2.17 | $0.32 to $0.41             |
+
+Latency went from 0.31 to about 0.34 seconds.
+
+The untuned program is still the one in production. Before any of these replaces it, it has to win on scans it has never seen.
+
+## If you have a Jev program
+
+1. Run the untuned program twice, so you know what noise looks like.
+2. Start with plain `dspy.GEPA` on the instructions, which needs no adapter, or TailTune on the question, which was the cheapest to run.
+3. Show the reflection model everything Jev sees, plus the reason for each correct answer. Don't cap what it writes until you've seen what it does with the space.
+4. For GEPA, make the minibatch big enough to contain mistakes. My program got only 14 of the 324 learning rows wrong, so I used 25 instead of the default 3.
+5. Run at least three times, and check the winner on rows nothing has touched.
+6. If one optimizer gets a fix, give it to the others before you compare them.
+
+## References
+
+- [Non-obvious things I learned about GEPA](/posts/non-obvious-things-about-gepa) and [How GEPA optimizes a multi-agent DSPy program](/posts/how-gepa-optimizes-a-multi-agent-dspy-program), my earlier posts
+- [Adapting Jev to your domain with GEPA](https://praneeth16.github.io/blog/adapting-jev-with-gepa)
+- [GEPA on Jev: only the criteria mattered](https://zenn.dev/mskbhd/articles/lab-724-dspy-gepa-jev-instructions-cri) (Japanese)
+- [LLM prompt techniques on Jev](https://github.com/leepokai/llm-prompt-techniques-on-jev)
+- [Do We Still Need Fine-Tuned Classifiers?](https://arxiv.org/html/2611.20191v1), which builds a GEPA-style search for decision models
+- [Question tuning](https://docs.typesafe.ai/cookbooks/question_tuning), the TypeSafe cookbook that introduces TailTune
+- [Building and optimizing Jev programs with DSPy](https://www.cmpnd.ai/blog/building-jev-programs-with-dspy.html), on ReAnchor
+- [SideQuestions: a DSPy optimizer for decision models](https://www.cmpnd.ai/blog/optimizing-decision-models-side-questions.html) and [its code](https://github.com/cmpnd-ai/dspy-side-questions)
